@@ -108,8 +108,8 @@ class G2Zeppelin(ModelProperties, AnisotropicSignalModelProperties):
 
     _parameter_ranges = {
         'mu': ([0, np.pi], [-np.pi, np.pi]),
-        'lambda_par': (.1, 3),
-        'lambda_perp': (.1, 3)
+        'lambda_par': (.1, 8),
+        'lambda_perp': (.1, 8)
     }
     _parameter_scales = {
         'mu': np.r_[1., 1.],
@@ -347,6 +347,94 @@ class G3TemporalZeppelin(ModelProperties, AnisotropicSignalModelProperties):
         return E_mean
 
 
+class G4Tensor(ModelProperties, AnisotropicSignalModelProperties):
+    r""" The Tensor model typically used in Diffusion Tensor Imaging.
+
+    Parameters
+    ----------
+    mu : array, shape(2),
+        angles [theta, phi] representing main orientation on the sphere.
+        theta is inclination of polar angle of main angle mu [0, pi].
+        phi is polar angle of main angle mu [-pi, pi].
+    psi : float,
+        angle in radians of the bingham distribution around mu [0, pi].
+    lambda_1 : float,
+        dominant diffusivity in m^2/s.
+    lambda_2 : float,
+        secondary diffusivity in m^2/s.
+    lambda_3 : float,
+        tertiary diffusivity in m^2/s.
+
+    Returns
+    -------
+    E_tensor : float or array, shape(N),
+        signal attenuation.
+
+    References
+    ----------
+    """
+    _required_acquisition_parameters = ['bvalues', 'gradient_directions']
+
+    _parameter_ranges = {
+        'mu': ([0, np.pi], [-np.pi, np.pi]),
+        'psi': (0, np.pi), 
+        'lambda_1': (1e-4, 8),
+        'lambda_2': (1e-4, 8),
+        'lambda_3': (1e-4, 8)
+    }
+    _parameter_scales = {
+        'mu': np.r_[1., 1.],
+        'psi': 1.,
+        'lambda_1': DIFFUSIVITY_SCALING,
+        'lambda_2': DIFFUSIVITY_SCALING,
+        'lambda_3': DIFFUSIVITY_SCALING
+    }
+    _parameter_types = {
+        'mu': 'orientation',
+        'psi': 'circular',
+        'lambda_1': 'normal',
+        'lambda_2': 'normal',
+        'lambda_3': 'normal'
+    }
+    _model_type = 'CompartmentModel'
+
+    def __init__(self, mu=None, psi=None, lambda_1=None, lambda_2=None, lambda_3=None):
+        self.mu = mu
+        self.psi = psi
+        self.lambda_1 = lambda_1 
+        self.lambda_2 = lambda_2
+        self.lambda_3 = lambda_3
+
+    def __call__(self, acquisition_scheme, **kwargs):
+        r'''
+        Estimates the signal attenuation.
+
+        Parameters
+        ----------
+        acquisition_scheme : DmipyAcquisitionScheme instance,
+            An acquisition scheme that has been instantiated using dMipy.
+        kwargs: keyword arguments to the model parameter values,
+            Is internally given as **parameter_dictionary.
+
+        Returns
+        -------
+        attenuation : float or array, shape(N),
+            signal attenuation
+        '''
+        bvals = acquisition_scheme.bvalues
+        n = acquisition_scheme.gradient_directions
+        lambda_1 = kwargs.get('lambda_1', self.lambda_1)
+        lambda_2 = kwargs.get('lambda_2', self.lambda_2)
+        lambda_3 = kwargs.get('lambda_3', self.lambda_3)
+        mu = kwargs.get('mu', self.mu)
+        psi = kwargs.get('psi', self.psi)
+        theta, phi = mu
+        R = utils.rotation_matrix_100_to_theta_phi_psi(theta, phi, psi)
+        E_tensor = _attenuation_tensor(
+            bvals, lambda_1, lambda_2, lambda_3, n, R)
+        return E_tensor
+
+
 def _attenuation_zeppelin(bvals, lambda_par, lambda_perp, n, mu):
     "Signal attenuation for Zeppelin model."
     mu_perpendicular_plane = np.eye(3) - np.outer(mu, mu)
@@ -361,5 +449,34 @@ def _attenuation_zeppelin(bvals, lambda_par, lambda_perp, n, mu):
     return E_zeppelin
 
 
+def _attenuation_tensor(bvals, lambda_1, lambda_2, lambda_3, n, R):
+    "Signal attenuation for Tensor model."  
+
+    lambdas = np.array([lambda_1, lambda_2, lambda_3])
+    D = R @ np.diag(lambdas) @ R.T # @ means matrix multiplication
+
+    # Dxx = D[0, 0]
+    # Dyy = D[1, 1]
+    # Dzz = D[2, 2]
+    # Dxy = D[0, 1]   
+    # Dxz = D[0, 2] 
+    # Dyz = D[1, 2]
+
+    # B[i] = b * [gx², gy², gz², 2·gx·gy, 2·gx·gz, 2·gy·gz]
+    # ADC = B · [Dxx, Dyy, Dzz, Dxy, Dxz, Dyz] = b * (Dxx·gx² + Dyy·gy² + Dzz·gz² + 2·Dxy·gx·gy + 2·Dxz·gx·gz + 2·Dyz·gy·gz)
+    # gx = n[:, 0]
+    # gy = n[:, 1]
+    # gz = n[:, 2]
+    # ADC = (Dxx * gx**2 + Dyy * gy**2 + Dzz * gz**2 + 2 * Dxy * gx * gy + 2 * Dxz * gx * gz + 2 * Dyz * gy * gz)
+
+    ADC = np.sum((n @ D) * n, axis=1)
+
+    E_tensor = np.exp(-bvals * ADC)
+    return E_tensor
+
+
 if have_numba:
     _attenuation_zeppelin = numba.njit()(_attenuation_zeppelin)
+
+if have_numba:
+    _attenuation_tensor = numba.njit()(_attenuation_tensor)

@@ -1,2 +1,4 @@
 *.pyc
 *~
+# migration 2026-12
+*.egg-info/
